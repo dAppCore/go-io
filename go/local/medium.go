@@ -280,6 +280,28 @@ func (medium *Medium) prepare(path string) (
 	string,
 	error,
 ) {
+	return medium.prepareLinks(path, true)
+}
+
+// prepareEntry is prepare for operations on the entry itself (Delete,
+// DeleteAll, Rename): a symlink at the end of the path is the thing acted on,
+// so only the folders above it are resolved.
+func (medium *Medium) prepareEntry(path string) (
+	*os.Root,
+	string,
+	error,
+) {
+	return medium.prepareLinks(path, false)
+}
+
+func (medium *Medium) prepareLinks(path string, follow bool) (
+	*os.Root,
+	string,
+	error,
+) {
+	if medium != nil && medium.wholeFilesystem() {
+		path = resolveLinks(path, follow)
+	}
 	drive, name, err := medium.rootPathOn(path)
 	if err != nil {
 		return nil, "", err
@@ -290,6 +312,50 @@ func (medium *Medium) prepare(path string) (
 	}
 	medium.runBeforeRootOperation()
 	return root, name, nil
+}
+
+// resolveLinks is a whole-filesystem medium's path with its symlinks
+// resolved. os.Root refuses an absolute symlink even when the root is "/",
+// where there is nothing to contain, and model folders, the Hugging Face
+// cache and Time Machine all use them. follow resolves the last element too
+// (Read, Open, Stat go through a link to what it points at); without it only
+// the folders above are resolved (Delete removes the link, not its target).
+// Folders that don't exist yet (Write making them) keep their names.
+//
+//	resolveLinks("/models/e2b/config.json", true) // "/Users/me/.cache/…/blobs/e4f9…"
+func resolveLinks(path string, follow bool) string {
+	if path == "" {
+		return path
+	}
+	path = normalisePath(path)
+	if !core.PathIsAbs(path) {
+		path = core.PathJoin(currentWorkingDir(), path)
+	}
+	path = core.PathJoin(path) // cleaned: "/tmp/victim/" splits as /tmp + victim, not /tmp/victim + victim
+	head, tail := path, ""
+	if !follow {
+		head, tail = core.PathDir(path), core.PathBase(path)
+	}
+	for {
+		if resolved := core.PathEvalSymlinks(head); resolved.OK {
+			if value, ok := resolved.Value.(string); ok {
+				if tail == "" {
+					return value
+				}
+				return core.PathJoin(value, tail)
+			}
+		}
+		parent := core.PathDir(head)
+		if parent == head {
+			return path
+		}
+		if tail == "" {
+			tail = core.PathBase(head)
+		} else {
+			tail = core.PathJoin(core.PathBase(head), tail)
+		}
+		head = parent
+	}
 }
 
 func ensureParent(root *os.Root, name string) error {
@@ -401,8 +467,20 @@ func (medium *Medium) Stat(path string) (
 	if err != nil {
 		return nil, core.E("local.Stat", core.Concat("stat failed: ", path), err)
 	}
+	// Through a link, the name is still the one asked for (as os.Stat has it).
+	if asked := core.PathBase(core.PathToSlash(normalisePath(path))); path != "" && asked != "/" && asked != "." && asked != info.Name() {
+		return namedInfo{FileInfo: info, name: asked}, nil
+	}
 	return info, nil
 }
+
+// namedInfo is a FileInfo under the name it was asked for by.
+type namedInfo struct {
+	fs.FileInfo
+	name string
+}
+
+func (info namedInfo) Name() string { return info.name }
 
 // Example: file, _ := medium.Open("config/app.yaml")
 func (medium *Medium) Open(path string) (
@@ -485,7 +563,7 @@ func (medium *Medium) WriteStream(path string) (
 
 // Example: _ = medium.Delete("config/app.yaml")
 func (medium *Medium) Delete(path string) error { // legacy error contract
-	root, name, err := medium.prepare(path)
+	root, name, err := medium.prepareEntry(path)
 	if err != nil {
 		return err
 	}
@@ -503,7 +581,7 @@ func (medium *Medium) Delete(path string) error { // legacy error contract
 
 // Example: _ = medium.DeleteAll("logs/archive")
 func (medium *Medium) DeleteAll(path string) error { // legacy error contract
-	root, name, err := medium.prepare(path)
+	root, name, err := medium.prepareEntry(path)
 	if err != nil {
 		return err
 	}
@@ -521,6 +599,9 @@ func (medium *Medium) DeleteAll(path string) error { // legacy error contract
 
 // Example: _ = medium.Rename("drafts/todo.txt", "archive/todo.txt")
 func (medium *Medium) Rename(oldPath, newPath string) error { // legacy error contract
+	if medium != nil && medium.wholeFilesystem() {
+		oldPath, newPath = resolveLinks(oldPath, false), resolveLinks(newPath, false)
+	}
 	oldDrive, oldName, err := medium.rootPathOn(oldPath)
 	if err != nil {
 		return err
