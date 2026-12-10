@@ -331,6 +331,7 @@ func resolveLinks(path string, follow bool) string {
 	if !core.PathIsAbs(path) {
 		path = core.PathJoin(currentWorkingDir(), path)
 	}
+	path = core.PathJoin(path) // cleaned: "/tmp/victim/" splits as /tmp + victim, not /tmp/victim + victim
 	head, tail := path, ""
 	if !follow {
 		head, tail = core.PathDir(path), core.PathBase(path)
@@ -466,8 +467,20 @@ func (medium *Medium) Stat(path string) (
 	if err != nil {
 		return nil, core.E("local.Stat", core.Concat("stat failed: ", path), err)
 	}
+	// Through a link, the name is still the one asked for (as os.Stat has it).
+	if asked := core.PathBase(core.PathToSlash(normalisePath(path))); path != "" && asked != "/" && asked != "." && asked != info.Name() {
+		return namedInfo{FileInfo: info, name: asked}, nil
+	}
 	return info, nil
 }
+
+// namedInfo is a FileInfo under the name it was asked for by.
+type namedInfo struct {
+	fs.FileInfo
+	name string
+}
+
+func (info namedInfo) Name() string { return info.name }
 
 // Example: file, _ := medium.Open("config/app.yaml")
 func (medium *Medium) Open(path string) (
